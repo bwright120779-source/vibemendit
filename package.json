@@ -1,0 +1,13 @@
+{
+  "name": "vibemendit",
+  "private": true,
+  "scripts": {
+    "test": "node --test apps/api/test/*.test.js",
+    "start": "node apps/api/src/server.js"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.26.9",
+    "better-sqlite3": "^13.0.1",
+    "express": "^4.21.2"
+  }
+}

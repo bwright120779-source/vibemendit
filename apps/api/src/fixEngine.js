@@ -2,6 +2,7 @@ const parser = require('@babel/parser');
 const { RULES, scanSource } = require('./scanner');
 const { computeSignatureHash } = require('./persistence/signature');
 const { lookupCachedFix, storeValidatedFix, demoteCachedFix } = require('./persistence/fixPatternCache');
+const { runGeneratedTestInSandbox } = require('./testRunner');
 
 const MAX_FIX_ATTEMPTS = 3;
 const TREATMENTS = {
@@ -106,6 +107,41 @@ function validateCandidate({ originalFindings, target, source, file }) {
   return { valid: true, reason: null };
 }
 
+async function verifyGeneratedTest({ llmClient, finding, file, fixedSource, changelogLine }) {
+  if (typeof llmClient?.generateTest !== 'function') return {};
+
+  let testCode;
+  try {
+    const generated = await llmClient.generateTest({
+      ruleId: finding.ruleId,
+      description: finding.description,
+      file,
+      fixedSource,
+      changelogLine
+    });
+    testCode = generated?.testCode;
+  } catch (error) {
+    return { testStatus: 'execution_error' };
+  }
+
+  if (typeof testCode !== 'string' || !testCode.trim()) return { testStatus: 'execution_error' };
+  try {
+    parseCandidate(testCode);
+  } catch (error) {
+    return { testStatus: 'parse_failed' };
+  }
+
+  let execution;
+  try {
+    execution = await runGeneratedTestInSandbox({ fixedSource, testCode });
+  } catch (error) {
+    return { testStatus: 'execution_error' };
+  }
+  if (execution.status === 'passed') return { testStatus: 'verified_passing', testCode };
+  if (execution.status === 'failed') return { testStatus: 'execution_failed' };
+  return { testStatus: 'execution_error' };
+}
+
 async function resolveFinding({ finding, source, file, originalFindings, database, llmClient }) {
   const treatment = classifyFinding(finding);
   const signatureHash = computeSignatureHash(finding);
@@ -128,7 +164,8 @@ async function resolveFinding({ finding, source, file, originalFindings, databas
     const validation = validateCandidate({ originalFindings, target: finding, source: candidate.source, file });
     if (!validation.valid) return { finding, status: 'needs manual review', source: 'static-only', signatureHash, attempts: 1, validation: [validation.reason] };
     storeValidatedFix(database, signatureHash, candidate.template);
-    return { finding, status: 'fixed', source: 'pattern-matched', signatureHash, fix: candidate.source, changelogLine: candidate.changelogLine, attempts: 1 };
+    const testResult = await verifyGeneratedTest({ llmClient, finding, file, fixedSource: candidate.source, changelogLine: candidate.changelogLine });
+    return { finding, status: 'fixed', source: 'pattern-matched', signatureHash, fix: candidate.source, changelogLine: candidate.changelogLine, attempts: 1, ...testResult };
   }
 
   let cached = lookupCachedFix(database, signatureHash);
@@ -161,7 +198,8 @@ async function resolveFinding({ finding, source, file, originalFindings, databas
       const validation = validateCandidate({ originalFindings, target: finding, source: candidate.source, file });
       if (validation.valid) {
         if (!cached.found) storeValidatedFix(database, signatureHash, JSON.stringify(candidate.template || { kind: 'line', original: lineRegion(source, finding).text, replacement: candidate.source.split(/\r?\n/)[finding.line - 1] }));
-        return { finding, status: 'fixed', source: cached.found ? 'pattern-matched' : 'llm-reasoned', signatureHash, fix: candidate.source, changelogLine: candidate.changelogLine, attempts: attempt };
+        const testResult = await verifyGeneratedTest({ llmClient, finding, file, fixedSource: candidate.source, changelogLine: candidate.changelogLine });
+        return { finding, status: 'fixed', source: cached.found ? 'pattern-matched' : 'llm-reasoned', signatureHash, fix: candidate.source, changelogLine: candidate.changelogLine, attempts: attempt, ...testResult };
       }
       previousValidation = validation.reason;
       if (cached.found) { demoteCachedFix(database, signatureHash); cached = { found: false, signatureHash }; }

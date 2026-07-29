@@ -5,6 +5,7 @@ const { createDatabase } = require('../src/persistence/database');
 const { computeSignatureHash } = require('../src/persistence/signature');
 const { lookupCachedFix } = require('../src/persistence/fixPatternCache');
 const { resolveFinding } = require('../src/fixEngine');
+const { SANDBOX_TIMEOUT_MS } = require('../src/testRunner');
 
 function database() {
   return createDatabase(':memory:');
@@ -29,6 +30,166 @@ test('mechanical secret fix is applied and cached as validated', async () => {
   assert.equal(cached.found, true);
   assert.equal(cached.confidenceScore, 1);
   db.close();
+});
+
+test('a mechanical fix generated test executes and reports verified_passing', async () => {
+  const source = "const apiKey = 'sk_live_1234567890abcdef';";
+  const scanResult = scanSource(source, 'secret.js');
+  const finding = scanResult.findings[0];
+  const result = await resolveFinding({
+    finding,
+    source,
+    file: 'secret.js',
+    originalFindings: scanResult.findings,
+    database: database(),
+    llmClient: {
+      generateFix: async () => { throw new Error('must not call LLM'); },
+      generateTest: async () => ({
+        testCode: [
+          "const test = require('node:test');",
+          "const assert = require('node:assert/strict');",
+          "test('loads fixed source', () => {",
+          "  assert.doesNotThrow(() => require('./fixed.js'));",
+          '});'
+        ].join('\n')
+      })
+    }
+  });
+
+  assert.equal(result.status, 'fixed');
+  assert.equal(result.testStatus, 'verified_passing');
+  assert.match(result.testCode, /loads fixed source/);
+});
+
+test('a failing generated test is excluded from the response', async () => {
+  const source = "const apiKey = 'sk_live_1234567890abcdef';";
+  const scanResult = scanSource(source, 'secret.js');
+  const finding = scanResult.findings[0];
+  const result = await resolveFinding({
+    finding,
+    source,
+    file: 'secret.js',
+    originalFindings: scanResult.findings,
+    database: database(),
+    llmClient: {
+      generateFix: async () => { throw new Error('must not call LLM'); },
+      generateTest: async () => ({
+        testCode: [
+          "const test = require('node:test');",
+          "const assert = require('node:assert/strict');",
+          "test('fails intentionally', () => {",
+          '  assert.equal(1, 2);',
+          '});'
+        ].join('\n')
+      })
+    }
+  });
+
+  assert.equal(result.status, 'fixed');
+  assert.equal(result.testStatus, 'execution_failed');
+  assert.equal('testCode' in result, false);
+});
+
+test('a hanging generated test times out and is excluded from the response', async () => {
+  const source = "const apiKey = 'sk_live_1234567890abcdef';";
+  const scanResult = scanSource(source, 'secret.js');
+  const finding = scanResult.findings[0];
+  const started = Date.now();
+  const result = await resolveFinding({
+    finding,
+    source,
+    file: 'secret.js',
+    originalFindings: scanResult.findings,
+    database: database(),
+    llmClient: {
+      generateFix: async () => { throw new Error('must not call LLM'); },
+      generateTest: async () => ({
+        testCode: [
+          "const test = require('node:test');",
+          "test('hangs forever', () => {",
+          '  while (true) {}',
+          '});'
+        ].join('\n')
+      })
+    }
+  });
+  const elapsedMs = Date.now() - started;
+
+  assert.equal(result.status, 'fixed');
+  assert.equal(result.testStatus, 'execution_error');
+  assert.equal('testCode' in result, false);
+  assert.ok(elapsedMs >= SANDBOX_TIMEOUT_MS - 500);
+  assert.ok(elapsedMs < SANDBOX_TIMEOUT_MS + 3000);
+});
+
+test('sandboxed generated tests cannot read parent environment variables', async () => {
+  const source = "const apiKey = 'sk_live_1234567890abcdef';";
+  const scanResult = scanSource(source, 'secret.js');
+  const finding = scanResult.findings[0];
+  process.env.VIBEMEND_SANDBOX_SENTINEL = 'visible-outside-sandbox';
+
+  try {
+    const result = await resolveFinding({
+      finding,
+      source,
+      file: 'secret.js',
+      originalFindings: scanResult.findings,
+      database: database(),
+      llmClient: {
+        generateFix: async () => { throw new Error('must not call LLM'); },
+        generateTest: async () => ({
+          testCode: [
+            "const test = require('node:test');",
+            "const assert = require('node:assert/strict');",
+            "test('env is stripped', () => {",
+            "  assert.equal(process.env.VIBEMEND_SANDBOX_SENTINEL, undefined);",
+            '});'
+          ].join('\n')
+        })
+      }
+    });
+
+    assert.equal(result.status, 'fixed');
+    assert.equal(result.testStatus, 'verified_passing');
+    assert.match(result.testCode, /env is stripped/);
+  } finally {
+    delete process.env.VIBEMEND_SANDBOX_SENTINEL;
+  }
+});
+
+test('negative control: a generated test that expects env leakage is not verified_passing', async () => {
+  const source = "const apiKey = 'sk_live_1234567890abcdef';";
+  const scanResult = scanSource(source, 'secret.js');
+  const finding = scanResult.findings[0];
+  process.env.VIBEMEND_SANDBOX_SENTINEL = 'visible-outside-sandbox';
+
+  try {
+    const result = await resolveFinding({
+      finding,
+      source,
+      file: 'secret.js',
+      originalFindings: scanResult.findings,
+      database: database(),
+      llmClient: {
+        generateFix: async () => { throw new Error('must not call LLM'); },
+        generateTest: async () => ({
+          testCode: [
+            "const test = require('node:test');",
+            "const assert = require('node:assert/strict');",
+            "test('env leaks (negative control expectation)', () => {",
+            "  assert.equal(process.env.VIBEMEND_SANDBOX_SENTINEL, 'visible-outside-sandbox');",
+            '});'
+          ].join('\n')
+        })
+      }
+    });
+
+    assert.equal(result.status, 'fixed');
+    assert.notEqual(result.testStatus, 'verified_passing');
+    assert.equal('testCode' in result, false);
+  } finally {
+    delete process.env.VIBEMEND_SANDBOX_SENTINEL;
+  }
 });
 
 test('a malformed secret finding returns manual review instead of throwing', async () => {

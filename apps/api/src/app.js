@@ -4,17 +4,44 @@ const { resolveScan } = require('./fixEngine');
 const { createDatabase } = require('./persistence/database');
 const { logScan } = require('./persistence/scanHistory');
 const { createLlmClient } = require('./llmClient');
-const { createPocketBaseClient, getPocketBaseConfig } = require('./persistence/pocketbaseClient');
+const { createPocketBaseClient, getBridgeConfig } = require('./persistence/pocketbaseClient');
 const { requireAuth } = require('./middleware/requireAuth');
+
+const BASE_ALLOWED_ORIGINS = [
+  'https://vibemendit.com'
+];
+
+function allowedOrigins() {
+  const extra = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  return new Set([...BASE_ALLOWED_ORIGINS, ...extra]);
+}
 
 function createApp({ database = createDatabase(), llmClient = createLlmClient(), pocketBase, scanFilesImpl = scanFiles, resolveScanImpl = resolveScan } = {}) {
   const app = express();
+  const allowedOriginSet = allowedOrigins();
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (!origin) return next();
+    if (!allowedOriginSet.has(origin)) return res.status(403).json({ error: 'Origin is not allowed' });
+
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+    return next();
+  });
+
   app.use(express.json({ limit: '5mb' }));
 
   const configuredPocketBase = pocketBase || (() => {
-    const pocketBaseConfig = getPocketBaseConfig();
-    return pocketBaseConfig.url && pocketBaseConfig.email && pocketBaseConfig.password
-      ? createPocketBaseClient({ config: pocketBaseConfig })
+    const bridgeConfig = getBridgeConfig();
+    return bridgeConfig.internalApiSecret
+      ? createPocketBaseClient({ config: bridgeConfig })
       : null;
   })();
 
@@ -50,6 +77,9 @@ function createApp({ database = createDatabase(), llmClient = createLlmClient(),
     }
     if (!deduction.deducted) {
       logScan(database, { userId: req.user.id, scanResult, resolutionSource, creditsUsed: 0 });
+      if (deduction.reason === 'insufficient_credits') {
+        return res.status(402).json({ error: "You're out of credits — top up or upgrade your plan" });
+      }
       return res.status(409).json({ error: 'Your scan completed, but a credit could not be deducted' });
     }
     logScan(database, { userId: req.user.id, scanResult, resolutionSource, creditsUsed: 1 });

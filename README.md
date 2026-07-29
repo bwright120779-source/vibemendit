@@ -45,6 +45,12 @@ Run the mandatory Layer 1 test set from the repository root:
 npm test
 ```
 
+## Credit Bridge Environment
+
+Set this required environment variable in Render for credit checks and deduction:
+
+- `INTERNAL_API_SECRET=30a3f8e1ab65fb7828e36b0c40519ad228f6aa35c6a11784d6e8cc20957c337e`
+
 ## Local Persistence
 
 The engine uses `better-sqlite3` for its local database. It provides a small,

@@ -62,29 +62,128 @@ test('scan history logging writes and reads back a completed Layer 1 scan', () =
   database.close();
 });
 
-test('PocketBase verifies users with auth-refresh and deducts exactly one credit', async () => {
+test('PocketBase verifies users with auth-refresh and uses bridge endpoints for credits', async () => {
   const requests = [];
   const responses = [
     { ok: true, json: async () => ({ record: { id: 'verified-user' } }) },
-    { ok: true, json: async () => ({ token: 'superuser-token' }) },
-    { ok: true, json: async () => ({ id: 'verified-user', credits: 3 }) },
-    { ok: true, json: async () => ({ token: 'superuser-token' }) },
-    { ok: true, json: async () => ({ id: 'verified-user', credits: 3 }) },
-    { ok: true, json: async () => ({ id: 'verified-user', credits: 2 }) }
+    { ok: true, json: async () => ({ userId: 'verified-user', plan: 'free', credits: 3 }) },
+    { ok: true, json: async () => ({ userId: 'verified-user', credits: 2 }) }
   ];
   const client = createPocketBaseClient({
-    config: { url: 'https://pb.test', email: 'service@example.com', password: 'secret' },
+    config: {
+      authBaseUrl: 'https://auth.test',
+      internalApiBaseUrl: 'https://bridge.test/hcgi/api/internal',
+      internalApiSecret: 'bridge-secret'
+    },
     fetchImpl: async (url, options = {}) => {
       requests.push({ url, options });
       return responses.shift();
     }
   });
   const verified = await client.authenticateUser('Bearer user-token');
+  const status = await client.checkUserCredits(verified.id);
   const deducted = await client.deductCredit(verified.id);
   assert.equal(verified.id, 'verified-user');
+  assert.deepEqual(status, { userId: 'verified-user', credits: 3, hasCredit: true });
   assert.deepEqual(deducted, { userId: 'verified-user', credits: 2, deducted: true });
-  assert.equal(requests[0].url, 'https://pb.test/api/collections/users/auth-refresh');
+  assert.equal(requests[0].url, 'https://auth.test/api/collections/users/auth-refresh');
   assert.equal(requests[0].options.headers.Authorization, 'Bearer user-token');
-  assert.equal(requests[3].options.method, 'PATCH');
-  assert.deepEqual(JSON.parse(requests[3].options.body), { credits: 2 });
+  assert.equal(requests[1].url, 'https://bridge.test/hcgi/api/internal/credit-check');
+  assert.equal(requests[1].options.method, 'POST');
+  assert.equal(requests[1].options.headers['x-internal-secret'], 'bridge-secret');
+  assert.deepEqual(JSON.parse(requests[1].options.body), { userId: 'verified-user' });
+  assert.equal(requests[2].url, 'https://bridge.test/hcgi/api/internal/credit-deduct');
+  assert.equal(requests[2].options.method, 'POST');
+  assert.equal(requests[2].options.headers['x-internal-secret'], 'bridge-secret');
+  assert.deepEqual(JSON.parse(requests[2].options.body), { userId: 'verified-user' });
+});
+
+test('PocketBase deduction maps 402 to insufficient credits outcome', async () => {
+  const requests = [];
+  const client = createPocketBaseClient({
+    config: {
+      authBaseUrl: 'https://auth.test',
+      internalApiBaseUrl: 'https://bridge.test/hcgi/api/internal',
+      internalApiSecret: 'bridge-secret'
+    },
+    fetchImpl: async (url, options = {}) => {
+      requests.push({ url, options });
+      if (url.endsWith('/credit-deduct')) {
+        return {
+          ok: false,
+          status: 402,
+          json: async () => ({ error: 'Insufficient credits', credits: 0 })
+        };
+      }
+      throw new Error('Unexpected URL in test');
+    }
+  });
+
+  const result = await client.deductCredit('verified-user');
+  assert.deepEqual(result, {
+    userId: 'verified-user',
+    credits: 0,
+    deducted: false,
+    reason: 'insufficient_credits'
+  });
+  assert.equal(requests[0].url, 'https://bridge.test/hcgi/api/internal/credit-deduct');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(requests[0].options.headers['x-internal-secret'], 'bridge-secret');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { userId: 'verified-user' });
+});
+
+test('PocketBase deduction still throws on 401 bridge failures', async () => {
+  const requests = [];
+  const client = createPocketBaseClient({
+    config: {
+      authBaseUrl: 'https://auth.test',
+      internalApiBaseUrl: 'https://bridge.test/hcgi/api/internal',
+      internalApiSecret: 'bridge-secret'
+    },
+    fetchImpl: async (url, options = {}) => {
+      requests.push({ url, options });
+      return {
+      ok: false,
+      status: 401,
+      json: async () => ({ error: 'upstream failure' })
+      };
+    }
+  });
+
+  await assert.rejects(
+    () => client.deductCredit('verified-user'),
+    /Credit bridge deduction failed with HTTP 401/
+  );
+  assert.equal(requests[0].url, 'https://bridge.test/hcgi/api/internal/credit-deduct');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(requests[0].options.headers['x-internal-secret'], 'bridge-secret');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { userId: 'verified-user' });
+});
+
+test('PocketBase deduction still throws on 500 bridge failures', async () => {
+  const requests = [];
+  const client = createPocketBaseClient({
+    config: {
+      authBaseUrl: 'https://auth.test',
+      internalApiBaseUrl: 'https://bridge.test/hcgi/api/internal',
+      internalApiSecret: 'bridge-secret'
+    },
+    fetchImpl: async (url, options = {}) => {
+      requests.push({ url, options });
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'upstream failure' })
+      };
+    }
+  });
+
+  await assert.rejects(
+    () => client.deductCredit('verified-user'),
+    /Credit bridge deduction failed with HTTP 500/
+  );
+  assert.equal(requests[0].url, 'https://bridge.test/hcgi/api/internal/credit-deduct');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(requests[0].options.headers['x-internal-secret'], 'bridge-secret');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { userId: 'verified-user' });
 });

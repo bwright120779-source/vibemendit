@@ -100,6 +100,28 @@ test('a completed scan with manual review still deducts exactly one credit', asy
   assert.equal(deductions, 1);
 });
 
+test('a post-scan 402 deduction result returns out-of-credits response', async () => {
+  let scanCalls = 0;
+  const server = await startApp({
+    pocketBase: pocketBase({
+      deductCredit: async () => ({ deducted: false, reason: 'insufficient_credits', credits: 0 })
+    }),
+    scanFilesImpl: () => {
+      scanCalls += 1;
+      return { findings: [], advisories: [], errors: [] };
+    },
+    resolveScanImpl: async () => []
+  });
+
+  const response = await scan(server, { token: 'valid-token' });
+  const body = await response.json();
+  server.close();
+
+  assert.equal(response.status, 402);
+  assert.match(body.error, /out of credits/);
+  assert.equal(scanCalls, 1);
+});
+
 test('a scan failure does not deduct a credit', async () => {
   let deductions = 0;
   const server = await startApp({
@@ -110,4 +132,34 @@ test('a scan failure does not deduct a credit', async () => {
   server.close();
   assert.equal(response.status, 500);
   assert.equal(deductions, 0);
+});
+
+test('allowed origin is accepted and request proceeds to auth checks', async () => {
+  const server = await startApp({ pocketBase: pocketBase() });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/scan`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://vibemendit.com' },
+    body: JSON.stringify({})
+  });
+  server.close();
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get('access-control-allow-origin'), 'https://vibemendit.com');
+});
+
+test('disallowed origin is rejected before auth checks', async () => {
+  let scanCalls = 0;
+  const server = await startApp({
+    pocketBase: pocketBase(),
+    scanFilesImpl: () => { scanCalls += 1; return { findings: [], advisories: [], errors: [] }; }
+  });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/scan`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://evil.example.com' },
+    body: JSON.stringify({})
+  });
+  const body = await response.json();
+  server.close();
+  assert.equal(response.status, 403);
+  assert.match(body.error, /Origin is not allowed/);
+  assert.equal(scanCalls, 0);
 });

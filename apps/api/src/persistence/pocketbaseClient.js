@@ -1,61 +1,69 @@
-function getPocketBaseConfig(env = process.env) {
+function getBridgeConfig(env = process.env) {
   return {
-    url: env.POCKETBASE_URL,
-    email: env.POCKETBASE_SERVICE_EMAIL,
-    password: env.POCKETBASE_SERVICE_PASSWORD
+    internalApiBaseUrl: env.INTERNAL_API_BASE_URL || 'https://vibemendit.com/hcgi/api/internal',
+    internalApiSecret: env.INTERNAL_API_SECRET,
+    authBaseUrl: env.POCKETBASE_AUTH_BASE_URL || env.INTERNAL_AUTH_BASE_URL || 'https://vibemendit.com/hcgi'
   };
 }
 
-function createPocketBaseClient({ config = getPocketBaseConfig(), fetchImpl = fetch } = {}) {
-  if (!config.url || !config.email || !config.password) {
-    throw new Error('PocketBase credit checks require POCKETBASE_URL, POCKETBASE_SERVICE_EMAIL, and POCKETBASE_SERVICE_PASSWORD');
+function createPocketBaseClient({ config = getBridgeConfig(), fetchImpl = fetch } = {}) {
+  if (!config.internalApiSecret) {
+    throw new Error('Credit bridge requires INTERNAL_API_SECRET');
   }
-
-  async function authenticate() {
-    const response = await fetchImpl(`${config.url}/api/collections/_superusers/auth-with-password`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ identity: config.email, password: config.password })
-    });
-    if (!response.ok) throw new Error(`PocketBase authentication failed with HTTP ${response.status}`);
-    return response.json();
+  if (!config.authBaseUrl) {
+    throw new Error('User authentication requires POCKETBASE_AUTH_BASE_URL or INTERNAL_AUTH_BASE_URL');
   }
 
   async function checkUserCredits(userId) {
     if (!userId) throw new Error('userId is required for a PocketBase credit check');
-    const auth = await authenticate();
-    const response = await fetchImpl(`${config.url}/api/collections/users/records/${encodeURIComponent(userId)}`, {
-      headers: { Authorization: auth.token }
+    const response = await fetchImpl(`${config.internalApiBaseUrl}/credit-check`, {
+      method: 'POST',
+      headers: {
+        'x-internal-secret': config.internalApiSecret,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ userId })
     });
-    if (!response.ok) throw new Error(`PocketBase credit lookup failed with HTTP ${response.status}`);
-    const user = await response.json();
-    const credits = Number(user.credits ?? 0);
+    if (!response.ok) throw new Error(`Credit bridge lookup failed with HTTP ${response.status}`);
+    const payload = await response.json();
+    const credits = Number(payload.credits ?? 0);
     return { userId, credits, hasCredit: credits > 0 };
   }
 
   async function deductCredit(userId) {
     if (!userId) throw new Error('userId is required for a PocketBase credit deduction');
-    const auth = await authenticate();
-    const recordUrl = `${config.url}/api/collections/users/records/${encodeURIComponent(userId)}`;
-    const currentResponse = await fetchImpl(recordUrl, {
-      headers: { Authorization: auth.token }
+    const response = await fetchImpl(`${config.internalApiBaseUrl}/credit-deduct`, {
+      method: 'POST',
+      headers: {
+        'x-internal-secret': config.internalApiSecret,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ userId })
     });
-    if (!currentResponse.ok) throw new Error(`PocketBase credit lookup failed with HTTP ${currentResponse.status}`);
-    const user = await currentResponse.json();
-    const credits = Number(user.credits ?? 0);
-    if (credits <= 0) return { userId, credits, deducted: false };
-    const updateResponse = await fetchImpl(recordUrl, {
-      method: 'PATCH',
-      headers: { Authorization: auth.token, 'content-type': 'application/json' },
-      body: JSON.stringify({ credits: credits - 1 })
-    });
-    if (!updateResponse.ok) throw new Error(`PocketBase credit deduction failed with HTTP ${updateResponse.status}`);
-    return { userId, credits: credits - 1, deducted: true };
+    if (response.status === 402) {
+      let payload = {};
+      try {
+        payload = await response.json();
+      } catch {
+        payload = {};
+      }
+      const result = { userId, deducted: false, reason: 'insufficient_credits' };
+      if (payload.credits !== undefined && payload.credits !== null) {
+        result.credits = Number(payload.credits);
+      }
+      return result;
+    }
+    if (!response.ok) {
+      throw new Error(`Credit bridge deduction failed with HTTP ${response.status}`);
+    }
+    const payload = await response.json();
+    const credits = Number(payload.credits ?? 0);
+    return { userId, credits, deducted: true };
   }
 
   async function authenticateUser(token) {
     if (!token) throw new Error('Bearer token is required');
-    const response = await fetchImpl(`${config.url}/api/collections/users/auth-refresh`, {
+    const response = await fetchImpl(`${config.authBaseUrl}/api/collections/users/auth-refresh`, {
       method: 'POST',
       headers: { Authorization: token, 'content-type': 'application/json' }
     });
@@ -69,4 +77,4 @@ function createPocketBaseClient({ config = getPocketBaseConfig(), fetchImpl = fe
   return { checkUserCredits, deductCredit, authenticateUser };
 }
 
-module.exports = { createPocketBaseClient, getPocketBaseConfig };
+module.exports = { createPocketBaseClient, getBridgeConfig };

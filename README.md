@@ -51,6 +51,20 @@ Set this required environment variable in Render for credit checks and deduction
 
 - `INTERNAL_API_SECRET=30a3f8e1ab65fb7828e36b0c40519ad228f6aa35c6a11784d6e8cc20957c337e`
 
+Optional overrides (defaults shown):
+
+- `INTERNAL_API_BASE_URL=https://vibemendit.com/hcgi/api/internal` — base URL for credit-check and credit-deduct bridge endpoints.
+- `POCKETBASE_AUTH_BASE_URL=https://vibemendit.com/hcgi` — base URL for PocketBase auth-refresh.
+
+If `INTERNAL_API_SECRET` is absent the `/api/scan` route returns `503` immediately.
+
+### Credit bridge error handling
+
+Each bridge call uses a 10-second timeout and retries once on a transient 5xx
+response. If both attempts fail the endpoint returns `502` with a
+`{ "error": "..." }` body. Non-JSON upstream responses are handled gracefully
+and logged server-side; the client always receives a structured JSON error.
+
 ## Local Persistence
 
 The engine uses `better-sqlite3` for its local database. It provides a small,
